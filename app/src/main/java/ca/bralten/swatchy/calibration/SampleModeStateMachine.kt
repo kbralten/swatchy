@@ -9,36 +9,43 @@ sealed interface SampleModeState<out F> {
 
     data object DetectingAndSolving : SampleModeState<Nothing>
 
-    data class ManualCornerAdjust<F>(
+    data class SampleReview<F>(
         val settledFrame: F,
-        val initialCorners: FloatArray
-    ) : SampleModeState<F> {
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is ManualCornerAdjust<*>) return false
-            return settledFrame == other.settledFrame && initialCorners.contentEquals(other.initialCorners)
-        }
-
-        override fun hashCode(): Int = 31 * (settledFrame?.hashCode() ?: 0) + initialCorners.contentHashCode()
-    }
-
-    data class CalibratedActive<F>(
-        val profile: CalibrationProfile,
         val corners: FloatArray,
-        val layout: CardLayout,
-        val settledFrame: F?
+        val resetCorners: FloatArray,
+        val autoDetected: Boolean,
+        val solvedProfile: CalibrationProfile?,
+        val solvedLayout: CardLayout,
+        val isSolving: Boolean = false
     ) : SampleModeState<F> {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
-            if (other !is CalibratedActive<*>) return false
-            return profile == other.profile &&
+            if (other !is SampleReview<*>) return false
+            return settledFrame == other.settledFrame &&
                 corners.contentEquals(other.corners) &&
-                layout == other.layout &&
-                settledFrame == other.settledFrame
+                resetCorners.contentEquals(other.resetCorners) &&
+                autoDetected == other.autoDetected &&
+                solvedProfile == other.solvedProfile &&
+                solvedLayout == other.solvedLayout &&
+                isSolving == other.isSolving
         }
 
-        override fun hashCode(): Int = 31 * profile.hashCode() + corners.contentHashCode()
+        override fun hashCode(): Int {
+            var result = settledFrame?.hashCode() ?: 0
+            result = 31 * result + corners.contentHashCode()
+            result = 31 * result + resetCorners.contentHashCode()
+            result = 31 * result + autoDetected.hashCode()
+            result = 31 * result + (solvedProfile?.hashCode() ?: 0)
+            result = 31 * result + solvedLayout.hashCode()
+            result = 31 * result + isSolving.hashCode()
+            return result
+        }
     }
+
+    data class CalibratedActive(
+        val profile: CalibrationProfile,
+        val layout: CardLayout
+    ) : SampleModeState<Nothing>
 }
 
 sealed interface SampleModeAction {
@@ -90,65 +97,75 @@ class SampleModeStateMachine<F : Any>(
         if (state !is SampleModeState.DetectingAndSolving) return
         val profile = result.profile
         if (result.detected && profile != null) {
-            state = SampleModeState.CalibratedActive(
-                profile = profile,
-                corners = result.corners.copyOf(),
-                layout = result.layout,
-                settledFrame = settledFrame
+            val detected = result.corners.copyOf()
+            state = SampleModeState.SampleReview(
+                settledFrame = settledFrame,
+                corners = detected,
+                resetCorners = detected.copyOf(),
+                autoDetected = true,
+                solvedProfile = profile,
+                solvedLayout = result.layout,
+                isSolving = false
             )
         } else {
-            val fallbackCorners = if (result.corners.size == 8) {
-                result.corners.copyOf()
-            } else {
-                floatArrayOf(0.2f, 0.25f, 0.8f, 0.25f, 0.8f, 0.75f, 0.2f, 0.75f)
-            }
-            state = SampleModeState.ManualCornerAdjust(
+            val defaultCorners = floatArrayOf(0.2f, 0.25f, 0.8f, 0.25f, 0.8f, 0.75f, 0.2f, 0.75f)
+            state = SampleModeState.SampleReview(
                 settledFrame = settledFrame,
-                initialCorners = fallbackCorners
+                corners = defaultCorners,
+                resetCorners = defaultCorners.copyOf(),
+                autoDetected = false,
+                solvedProfile = null,
+                solvedLayout = CardLayout.AUTO,
+                isSolving = false
             )
         }
     }
 
-    fun onOpenManualCornerAdjust(fallbackFrame: F? = null): Boolean {
-        return when (val cur = state) {
-            is SampleModeState.CalibratedActive -> {
-                val frame = cur.settledFrame ?: fallbackFrame ?: return false
-                state = SampleModeState.ManualCornerAdjust(
-                    settledFrame = frame,
-                    initialCorners = cur.corners.copyOf()
-                )
-                true
-            }
-            is SampleModeState.IdleUncalibrated -> {
-                val frame = fallbackFrame ?: return false
-                state = SampleModeState.ManualCornerAdjust(
-                    settledFrame = frame,
-                    initialCorners = floatArrayOf(0.2f, 0.25f, 0.8f, 0.25f, 0.8f, 0.75f, 0.2f, 0.75f)
-                )
-                true
-            }
-            else -> false
-        }
-    }
-
-    fun onManualSolveComplete(result: DetectionAndSolveResult, settledFrame: F) {
-        val profile = result.profile ?: return
-        state = SampleModeState.CalibratedActive(
-            profile = profile,
-            corners = result.corners.copyOf(),
-            layout = result.layout,
-            settledFrame = settledFrame
+    fun onReviewSolvingStarted(corners: FloatArray) {
+        val cur = state as? SampleModeState.SampleReview<F> ?: return
+        state = cur.copy(
+            corners = corners.copyOf(),
+            isSolving = true
         )
     }
 
-    fun onCancelManualAdjust(previousCalibrated: SampleModeState.CalibratedActive<F>?): SampleModeAction {
-        return if (previousCalibrated != null) {
-            state = previousCalibrated
-            SampleModeAction.None
-        } else {
-            state = SampleModeState.IdleUncalibrated
-            SampleModeAction.UnlockHardware
+    fun onReviewSolveComplete(result: DetectionAndSolveResult, corners: FloatArray) {
+        val cur = state as? SampleModeState.SampleReview<F> ?: return
+        state = cur.copy(
+            corners = corners.copyOf(),
+            solvedProfile = result.profile,
+            solvedLayout = result.layout,
+            isSolving = false
+        )
+    }
+
+    fun onAcceptSample(): Boolean {
+        val cur = state as? SampleModeState.SampleReview<F> ?: return false
+        val profile = cur.solvedProfile ?: return false
+        state = SampleModeState.CalibratedActive(
+            profile = profile,
+            layout = cur.solvedLayout
+        )
+        return true
+    }
+
+    fun onAcceptSolvedManual(result: DetectionAndSolveResult): Boolean {
+        val cur = state as? SampleModeState.SampleReview<F> ?: return false
+        val profile = result.profile
+        if (profile == null) {
+            state = cur.copy(isSolving = false)
+            return false
         }
+        state = SampleModeState.CalibratedActive(
+            profile = profile,
+            layout = result.layout
+        )
+        return true
+    }
+
+    fun onRetakeSample(): SampleModeAction {
+        state = SampleModeState.IdleUncalibrated
+        return SampleModeAction.UnlockHardware
     }
 
     fun onReSampleCard(): SampleModeAction {

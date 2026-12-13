@@ -13,10 +13,10 @@ import ca.bralten.swatchy.calibration.PatchyNative
 import ca.bralten.swatchy.calibration.ReticleSample
 import ca.bralten.swatchy.data.PinpointSizeOption
 import ca.bralten.swatchy.data.ReticleMode
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.max
@@ -26,7 +26,14 @@ import kotlin.math.roundToInt
 data class PauseCaptureData(
     val correctedSample: ReticleSample,
     val rawSample: ReticleSample,
-    val thumbnailJpeg: ByteArray
+    val sampleImageRect: FloatArray,
+    val cleanBitmap: Bitmap
+)
+
+data class PausedResampleData(
+    val correctedSample: ReticleSample,
+    val rawSample: ReticleSample,
+    val sampleImageRect: FloatArray
 )
 
 class ColorCorrectedView(
@@ -108,7 +115,9 @@ class ColorCorrectedRenderer(
     private val dynamicUv: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
     private val readbackBuffer: ByteBuffer = ByteBuffer.allocateDirect(32 * 32 * 4)
-    private val thumbReadbackBuffer: ByteBuffer = ByteBuffer.allocateDirect(320 * 426 * 4)
+    private var thumbWidth = 0
+    private var thumbHeight = 0
+    private var thumbReadbackBuffer: ByteBuffer? = null
 
     @Volatile
     private var viewWidth = 1
@@ -122,8 +131,7 @@ class ColorCorrectedRenderer(
     private var isDebugPhotoMode = false
     @Volatile
     private var pendingDebugBitmap: Bitmap? = null
-    @Volatile
-    private var hasNewCameraFrame = false
+    private val hasNewCameraFrame = AtomicBoolean(false)
     @Volatile
     private var isPaused = false
     @Volatile
@@ -143,12 +151,18 @@ class ColorCorrectedRenderer(
     @Volatile
     private var pinpointSize = PinpointSizeOption.PX_7
     @Volatile
+    private var reticleNormX = 0.5f
+    @Volatile
+    private var reticleNormY = 0.5f
+    @Volatile
     private var lastSampleTimeMs = 0L
     @Volatile
     private var currentViewportTransform = ViewportTransform()
 
     @Volatile
     private var pendingPauseCapture: ((PauseCaptureData) -> Unit)? = null
+    @Volatile
+    private var pendingPausedResample: ((PausedResampleData) -> Unit)? = null
 
     fun setCameraResolution(uprightW: Int, uprightH: Int) {
         if (uprightW <= 0 || uprightH <= 0) return
@@ -196,8 +210,20 @@ class ColorCorrectedRenderer(
         requestRender()
     }
 
+    fun setReticlePosition(normX: Float, normY: Float) {
+        reticleNormX = normX.coerceIn(0f, 1f)
+        reticleNormY = normY.coerceIn(0f, 1f)
+        reticleDirty = true
+        requestRender()
+    }
+
     fun capturePauseData(callback: (PauseCaptureData) -> Unit) {
         pendingPauseCapture = callback
+        requestRender()
+    }
+
+    fun capturePausedResample(callback: (PausedResampleData) -> Unit) {
+        pendingPausedResample = callback
         requestRender()
     }
 
@@ -236,9 +262,13 @@ class ColorCorrectedRenderer(
         createUtilityFbos()
         lutDirty = true
 
+        surfaceTexture?.setOnFrameAvailableListener(null)
+        surfaceTexture?.release()
+        hasNewCameraFrame.set(false)
+
         val st = SurfaceTexture(oesTexId)
         st.setOnFrameAvailableListener {
-            hasNewCameraFrame = true
+            hasNewCameraFrame.set(true)
             if (!isPaused && !isDebugPhotoMode) {
                 requestRender()
             }
@@ -255,10 +285,13 @@ class ColorCorrectedRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         val st = surfaceTexture
-        if (hasNewCameraFrame && st != null && !isPaused && !isDebugPhotoMode) {
-            st.updateTexImage()
-            st.getTransformMatrix(texMatrix)
-            hasNewCameraFrame = false
+        if (st != null && !isPaused && !isDebugPhotoMode && hasNewCameraFrame.getAndSet(false)) {
+            try {
+                st.updateTexImage()
+                st.getTransformMatrix(texMatrix)
+            } catch (_: RuntimeException) {
+                // SurfaceTexture may be detached/released during surface recreation
+            }
         }
 
         val dbgBmp = pendingDebugBitmap
@@ -286,10 +319,22 @@ class ColorCorrectedRenderer(
         if (pauseCb != null) {
             pendingPauseCapture = null
             renderStage4ToFbo(rawFboId, 0f)
-            val correctedSample = readReticleFromFbo(correctedFboTexId)
-            val rawSample = readReticleFromFbo(rawFboTexId)
-            val thumbBytes = captureThumbnailJpeg(correctedFboTexId)
-            pauseCb(PauseCaptureData(correctedSample, rawSample, thumbBytes))
+            val uvRect = computeReticleFboUvRect()
+            val imageRect = ViewportTransform.fboUvRectToImageNormRect(uvRect)
+            val correctedSample = readReticleFromFbo(correctedFboTexId, uvRect)
+            val rawSample = readReticleFromFbo(rawFboTexId, uvRect)
+            val cleanBmp = captureCleanBitmap(correctedFboTexId)
+            pauseCb(PauseCaptureData(correctedSample, rawSample, imageRect, cleanBmp))
+        }
+
+        val resampleCb = pendingPausedResample
+        if (resampleCb != null) {
+            pendingPausedResample = null
+            val uvRect = computeReticleFboUvRect()
+            val imageRect = ViewportTransform.fboUvRectToImageNormRect(uvRect)
+            val correctedSample = readReticleFromFbo(correctedFboTexId, uvRect)
+            val rawSample = readReticleFromFbo(rawFboTexId, uvRect)
+            resampleCb(PausedResampleData(correctedSample, rawSample, imageRect))
         }
 
         // Pass 2: blit correctedFboTexId to screen
@@ -314,9 +359,9 @@ class ColorCorrectedRenderer(
 
         drawQuad(dynamicPos, fullQuadUv)
 
-        // Throttled live reticle sampling (~15 Hz) or immediate update when dirty
+        // Throttled live reticle sampling (~15 Hz) or immediate update when dirty (even while paused)
         val now = System.currentTimeMillis()
-        if (!isPaused && (reticleDirty || now - lastSampleTimeMs >= 66L)) {
+        if (reticleDirty || (!isPaused && now - lastSampleTimeMs >= 66L)) {
             lastSampleTimeMs = now
             reticleDirty = false
             val sample = readReticleFromFbo(correctedFboTexId)
@@ -362,9 +407,11 @@ class ColorCorrectedRenderer(
         drawQuad(fullQuadPos, fullQuadUv)
     }
 
-    private fun readReticleFromFbo(sourceTexId: Int): ReticleSample {
+    private fun computeReticleFboUvRect(): FloatArray {
         val vt = currentViewportTransform
-        val uvRect = when (reticleMode) {
+        val cx = reticleNormX
+        val cy = reticleNormY
+        return when (reticleMode) {
             ReticleMode.PINPOINT -> {
                 val sidePx = when (pinpointSize) {
                     PinpointSizeOption.PX_7 -> 7f
@@ -372,16 +419,21 @@ class ColorCorrectedRenderer(
                 }
                 val halfW = (sidePx * 0.5f) / max(1, vt.viewWidth)
                 val halfH = (sidePx * 0.5f) / max(1, vt.viewHeight)
-                vt.viewNormRectToFboUvRect(0.5f - halfW, 0.5f - halfH, 0.5f + halfW, 0.5f + halfH)
+                vt.viewNormRectToFboUvRect(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
             }
             ReticleMode.AREA -> {
                 val sidePx = min(vt.viewWidth, vt.viewHeight) / 3f
                 val halfW = (sidePx * 0.5f) / max(1, vt.viewWidth)
                 val halfH = (sidePx * 0.5f) / max(1, vt.viewHeight)
-                vt.viewNormRectToFboUvRect(0.5f - halfW, 0.5f - halfH, 0.5f + halfW, 0.5f + halfH)
+                vt.viewNormRectToFboUvRect(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
             }
         }
+    }
 
+    private fun readReticleFromFbo(
+        sourceTexId: Int,
+        uvRect: FloatArray = computeReticleFboUvRect()
+    ): ReticleSample {
         val sampleDim = if (reticleMode == ReticleMode.PINPOINT) 7 else 32
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, readbackFboId)
         GLES30.glViewport(0, 0, sampleDim, sampleDim)
@@ -406,33 +458,55 @@ class ColorCorrectedRenderer(
         return PatchyNative.aggregateReticleRgba(readbackBuffer, sampleDim * sampleDim)
     }
 
-    private fun captureThumbnailJpeg(sourceTexId: Int): ByteArray {
-        val tw = 320
-        val th = 426
+    private fun captureCleanBitmap(sourceTexId: Int): Bitmap {
+        val maxDim = 1080
+        val w = fboWidth.coerceAtLeast(16)
+        val h = fboHeight.coerceAtLeast(16)
+        val scale = if (max(w, h) > maxDim) maxDim.toFloat() / max(w, h).toFloat() else 1f
+        val tw = (w * scale).roundToInt().coerceAtLeast(16)
+        val th = (h * scale).roundToInt().coerceAtLeast(16)
+
+        ensureCaptureFbo(tw, th)
+        val buf = thumbReadbackBuffer!!
+
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, thumbFboId)
         GLES30.glViewport(0, 0, tw, th)
 
-        val prog = blitProgram ?: return ByteArray(0)
-        prog.use()
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTexId)
-        GLES30.glUniform1i(prog.uniformLocation("uTex"), 0)
+        val prog = blitProgram
+        if (prog != null) {
+            prog.use()
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sourceTexId)
+            GLES30.glUniform1i(prog.uniformLocation("uTex"), 0)
 
-        // Flip Y in UV so readPixels yields upright Bitmap directly
-        dynamicUv.clear()
-        dynamicUv.put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)).position(0)
-        drawQuad(fullQuadPos, dynamicUv)
+            // Flip Y in UV so readPixels yields upright Bitmap directly
+            dynamicUv.clear()
+            dynamicUv.put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)).position(0)
+            drawQuad(fullQuadPos, dynamicUv)
 
-        thumbReadbackBuffer.clear()
-        GLES30.glReadPixels(0, 0, tw, th, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, thumbReadbackBuffer)
-        thumbReadbackBuffer.rewind()
+            buf.clear()
+            GLES30.glReadPixels(0, 0, tw, th, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            buf.rewind()
+        }
 
         val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(thumbReadbackBuffer)
-        val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-        bmp.recycle()
-        return baos.toByteArray()
+        if (prog != null) {
+            bmp.copyPixelsFromBuffer(buf)
+        }
+        return bmp
+    }
+
+    private fun ensureCaptureFbo(tw: Int, th: Int) {
+        if (tw == thumbWidth && th == thumbHeight && thumbReadbackBuffer != null) return
+        thumbWidth = tw
+        thumbHeight = th
+        thumbReadbackBuffer = ByteBuffer.allocateDirect(tw * th * 4)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, thumbTexId)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, tw, th, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, thumbFboId)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, thumbTexId, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
     private fun uploadToneLut(lut: FloatArray) {
@@ -514,12 +588,13 @@ class ColorCorrectedRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, readbackFboId)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, readbackTexId, 0)
 
+        thumbWidth = 0
+        thumbHeight = 0
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, thumbTexId)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 320, 426, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, thumbFboId)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, thumbTexId, 0)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }

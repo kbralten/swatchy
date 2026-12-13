@@ -5,38 +5,34 @@ import kotlin.math.abs
 
 /**
  * Exponential Moving Average (EMA) temporal profile smoother for Fixture Mode (FR-4.2).
- * Smooths whiteBalance[3], toneLut[256], ccm[9], and quad corners[8] with alpha = 0.25.
+ * Smooths whiteBalance[3], toneLut[256], and ccm[9] with alpha = 0.25.
  * Resets immediately if mean patch DeltaE2000 jumps > 8.0 or layout changes.
  */
 class ProfileSmoother(private val alpha: Float = 0.25f) {
 
     data class SmoothedOutput(
         val profile: CalibrationProfile,
-        val corners: FloatArray,
         val didReset: Boolean
     )
 
     private var prevProfile: CalibrationProfile? = null
-    private var prevCorners: FloatArray? = null
     private var prevSampledSrgb: FloatArray? = null
 
     fun update(
         newProfile: CalibrationProfile,
-        newCorners: FloatArray,
         sampledSrgb: FloatArray? = null
     ): SmoothedOutput {
         val current = prevProfile
-        val currentCorners = prevCorners
 
-        if (current == null || currentCorners == null || current.layoutCode != newProfile.layoutCode) {
-            return resetWith(newProfile, newCorners, sampledSrgb, didReset = current != null)
+        if (current == null || current.layoutCode != newProfile.layoutCode) {
+            return resetWith(newProfile, sampledSrgb, didReset = current != null)
         }
 
         // Reset immediately if lighting jumps > 8.0 DeltaE2000 (either patch-to-patch or calibration DeltaE shift)
         val deltaEShift = abs(newProfile.meanDeltaEAfter - current.meanDeltaEAfter)
         val patchShift = computeMeanPatchDeltaE(prevSampledSrgb, sampledSrgb)
         if (deltaEShift > 8.0f || patchShift > 8.0f) {
-            return resetWith(newProfile, newCorners, sampledSrgb, didReset = true)
+            return resetWith(newProfile, sampledSrgb, didReset = true)
         }
 
         val invAlpha = 1f - alpha
@@ -49,9 +45,6 @@ class ProfileSmoother(private val alpha: Float = 0.25f) {
         val ccm = FloatArray(9) { i ->
             invAlpha * current.ccm[i] + alpha * newProfile.ccm[i]
         }
-        val corners = FloatArray(8) { i ->
-            invAlpha * currentCorners[i] + alpha * newCorners[i]
-        }
 
         val smoothed = newProfile.copy(
             whiteBalance = wb,
@@ -59,20 +52,17 @@ class ProfileSmoother(private val alpha: Float = 0.25f) {
             ccm = ccm
         )
         prevProfile = smoothed
-        prevCorners = corners
         prevSampledSrgb = sampledSrgb?.copyOf()
-        return SmoothedOutput(smoothed, corners, didReset = false)
+        return SmoothedOutput(smoothed, didReset = false)
     }
 
     fun reset() {
         prevProfile = null
-        prevCorners = null
         prevSampledSrgb = null
     }
 
     private fun resetWith(
         profile: CalibrationProfile,
-        corners: FloatArray,
         sampledSrgb: FloatArray?,
         didReset: Boolean
     ): SmoothedOutput {
@@ -81,11 +71,9 @@ class ProfileSmoother(private val alpha: Float = 0.25f) {
             toneLut = profile.toneLut.copyOf(),
             ccm = profile.ccm.copyOf()
         )
-        val copyCorners = corners.copyOf()
         prevProfile = copyProfile
-        prevCorners = copyCorners
         prevSampledSrgb = sampledSrgb?.copyOf()
-        return SmoothedOutput(copyProfile, copyCorners, didReset = didReset)
+        return SmoothedOutput(copyProfile, didReset = didReset)
     }
 
     private fun computeMeanPatchDeltaE(prev: FloatArray?, curr: FloatArray?): Float {

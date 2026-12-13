@@ -18,10 +18,12 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 data class CameraFrameData(
     val rgbaBuffer: ByteBuffer,
@@ -40,8 +42,10 @@ class CameraController(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
-    private var activeSurface: Surface? = null
+    private var boundSurfaceTexture: SurfaceTexture? = null
+    private var boundLifecycleOwner: LifecycleOwner? = null
     private var isBound = false
+    private val bindGeneration = AtomicInteger(0)
 
     @Volatile
     private var frameConsumer: ((CameraFrameData) -> Unit)? = null
@@ -65,8 +69,14 @@ class CameraController(
         surfaceTexture: SurfaceTexture,
         onResolutionKnown: (width: Int, height: Int) -> Unit
     ) {
+        val gen = bindGeneration.incrementAndGet()
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
+            if (gen != bindGeneration.get()) return@addListener
+            if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) return@addListener
+            if (isBound && boundSurfaceTexture === surfaceTexture && boundLifecycleOwner === lifecycleOwner) {
+                return@addListener
+            }
             val provider = providerFuture.get()
             cameraProvider = provider
             bindInternal(provider, lifecycleOwner, surfaceTexture, onResolutionKnown)
@@ -97,12 +107,9 @@ class CameraController(
             val res = request.resolution
             surfaceTexture.setDefaultBufferSize(res.width, res.height)
             onResolutionKnown(res.width, res.height)
-            activeSurface?.release()
             val surface = Surface(surfaceTexture)
-            activeSurface = surface
-            request.provideSurface(surface, analysisExecutor) {
+            request.provideSurface(surface, ContextCompat.getMainExecutor(context)) {
                 surface.release()
-                if (activeSurface === surface) activeSurface = null
             }
         }
 
@@ -130,15 +137,20 @@ class CameraController(
             analysis
         )
         activeCamera = camera
+        boundSurfaceTexture = surfaceTexture
+        boundLifecycleOwner = lifecycleOwner
         isBound = true
         hardwareLockController.inspectCapabilities(camera.cameraInfo)
         hardwareLockController.restoreOnWake(camera.cameraControl)
     }
 
     fun sleep() {
+        bindGeneration.incrementAndGet()
         val action = Runnable {
             cameraProvider?.unbindAll()
             activeCamera = null
+            boundSurfaceTexture = null
+            boundLifecycleOwner = null
             isBound = false
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -165,8 +177,6 @@ class CameraController(
 
     fun release() {
         sleep()
-        activeSurface?.release()
-        activeSurface = null
         analysisExecutor.shutdown()
     }
 

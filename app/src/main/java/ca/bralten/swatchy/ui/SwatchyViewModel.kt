@@ -1,6 +1,7 @@
 package ca.bralten.swatchy.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
@@ -21,6 +22,7 @@ import ca.bralten.swatchy.color.ColorSpaceType
 import ca.bralten.swatchy.color.SwatchColorValues
 import ca.bralten.swatchy.data.PinpointSizeOption
 import ca.bralten.swatchy.data.ReticleMode
+import ca.bralten.swatchy.data.SampleImageOverlay
 import ca.bralten.swatchy.data.SettingsStore
 import ca.bralten.swatchy.data.SwatchDatabase
 import ca.bralten.swatchy.data.SwatchEntity
@@ -28,6 +30,8 @@ import ca.bralten.swatchy.data.SwatchRepository
 import ca.bralten.swatchy.data.UserSettings
 import ca.bralten.swatchy.gl.ColorCorrectedRenderer
 import ca.bralten.swatchy.gl.PauseCaptureData
+import ca.bralten.swatchy.gl.PausedResampleData
+import ca.bralten.swatchy.gl.ReticlePosition
 import ca.bralten.swatchy.gl.ViewportTransform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -46,9 +50,11 @@ data class ViewfinderUiState(
     val liveColorValues: SwatchColorValues = ColorSpaceConverter.convertFromSrgb255(128f, 128f, 128f),
     val isPaused: Boolean = false,
     val savedToastId: Long? = null,
+    val savedToastText: String? = null,
     val debugFrameLabel: String? = null,
     val viewportTransform: ViewportTransform = ViewportTransform(),
-    val hasCameraPermission: Boolean = false
+    val hasCameraPermission: Boolean = false,
+    val reticlePosition: ReticlePosition = ReticlePosition.CENTER
 )
 
 class SwatchyViewModel(application: Application) : AndroidViewModel(application) {
@@ -61,16 +67,32 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
     val cameraController = CameraController(application, hardwareLockController)
     val coordinator = CalibrationCoordinator(viewModelScope, cameraController)
 
+    @Volatile
     private var renderer: ColorCorrectedRenderer? = null
+    @Volatile
     private var activeSurfaceTexture: android.graphics.SurfaceTexture? = null
+    @Volatile
     private var activeLifecycleOwner: LifecycleOwner? = null
 
     private val _liveSample = MutableStateFlow(ReticleSample(128f, 128f, 128f, 0f))
     private val _isPaused = MutableStateFlow(false)
-    private val _savedToastId = MutableStateFlow<Long?>(null)
+    private val _savedToast = MutableStateFlow<Pair<Long, String>?>(null)
     private val _debugFrame = MutableStateFlow<LoadedDebugFrame?>(null)
     private val _viewportTransform = MutableStateFlow(ViewportTransform())
     private val _hasCameraPermission = MutableStateFlow(false)
+    private val _reticlePosition = MutableStateFlow(ReticlePosition.CENTER)
+
+    private data class HeldSwatchSession(
+        val swatchId: Long,
+        val entity: SwatchEntity,
+        val cleanBitmap: Bitmap
+    )
+
+    private var heldSession: HeldSwatchSession? = null
+    private var holdInitInFlight = false
+    private var holdNeedsResampleAfterInit = false
+    private var holdSessionEpoch = 0
+    private var holdResampleSeq = 0
 
     val swatches: StateFlow<List<SwatchEntity>> = swatchRepo.observeSwatches()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -85,13 +107,21 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
         BaseStateTuple(settings, calibration, hw, sample, paused)
     }
 
+    private val viewportMetaFlow = combine(
+        _viewportTransform,
+        _hasCameraPermission,
+        _reticlePosition
+    ) { vt, hasPerm, pos ->
+        Triple(vt, hasPerm, pos)
+    }
+
     val uiState: StateFlow<ViewfinderUiState> = combine(
         baseFlow,
-        _savedToastId,
+        _savedToast,
         _debugFrame,
-        _viewportTransform,
-        _hasCameraPermission
-    ) { base, savedId, dbg, vt, hasPerm ->
+        viewportMetaFlow
+    ) { base, savedToast, dbg, meta ->
+        val (vt, hasPerm, reticlePos) = meta
         val values = ColorSpaceConverter.convertFromSrgb255(base.sample.r, base.sample.g, base.sample.b)
         ViewfinderUiState(
             settings = base.settings,
@@ -100,10 +130,12 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
             liveSample = base.sample,
             liveColorValues = values,
             isPaused = base.paused,
-            savedToastId = savedId,
+            savedToastId = savedToast?.first,
+            savedToastText = savedToast?.second,
             debugFrameLabel = dbg?.label,
             viewportTransform = vt,
-            hasCameraPermission = hasPerm
+            hasCameraPermission = hasPerm,
+            reticlePosition = reticlePos
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ViewfinderUiState())
 
@@ -133,6 +165,8 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
         val strength = if (st.calibration.mode == CalibrationMode.NONE) 0f else 1f
         r.setProfile(st.calibration.activeProfile, st.settings.applyToneCurve, strength)
         r.setReticleConfig(st.settings.reticleMode, st.settings.pinpointSize)
+        val pos = _reticlePosition.value
+        r.setReticlePosition(pos.x, pos.y)
         _debugFrame.value?.let { r.setDebugBitmap(it.bitmap) }
     }
 
@@ -145,10 +179,12 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onSurfaceTextureReady(st: android.graphics.SurfaceTexture, lifecycleOwner: LifecycleOwner) {
-        activeSurfaceTexture = st
-        activeLifecycleOwner = lifecycleOwner
-        if (_hasCameraPermission.value && _debugFrame.value == null && !_isPaused.value) {
-            bindCameraIfReady()
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            activeSurfaceTexture = st
+            activeLifecycleOwner = lifecycleOwner
+            if (_hasCameraPermission.value && _debugFrame.value == null && !_isPaused.value) {
+                bindCameraIfReady()
+            }
         }
     }
 
@@ -166,6 +202,46 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
 
     fun onViewportChanged(vt: ViewportTransform) {
         _viewportTransform.value = vt
+        val cur = _reticlePosition.value
+        val settings = uiState.value.settings
+        val clamped = ReticlePosition.clamp(
+            normX = cur.x,
+            normY = cur.y,
+            vt = vt,
+            reticleMode = settings.reticleMode,
+            pinpointSize = settings.pinpointSize
+        )
+        if (clamped != cur) {
+            _reticlePosition.value = clamped
+            renderer?.setReticlePosition(clamped.x, clamped.y)
+        }
+    }
+
+    fun onDragReticleBy(dxPx: Float, dyPx: Float) {
+        val vt = _viewportTransform.value
+        if (vt.viewWidth <= 1 || vt.viewHeight <= 1) return
+        val cur = _reticlePosition.value
+        val settings = uiState.value.settings
+        val next = ReticlePosition.clamp(
+            normX = cur.x + dxPx / vt.viewWidth.toFloat(),
+            normY = cur.y + dyPx / vt.viewHeight.toFloat(),
+            vt = vt,
+            reticleMode = settings.reticleMode,
+            pinpointSize = settings.pinpointSize
+        )
+        if (next != cur) {
+            _reticlePosition.value = next
+            if (_isPaused.value && heldSession == null && !holdInitInFlight) {
+                _savedToast.value = null
+            }
+            renderer?.setReticlePosition(next.x, next.y)
+        }
+    }
+
+    fun onReticleDragEnd() {
+        if (_isPaused.value && (heldSession != null || holdInitInFlight)) {
+            refreshHeldSwatchSample()
+        }
     }
 
     fun onReticleSampled(sample: ReticleSample) {
@@ -178,6 +254,12 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
             val r = renderer
             val curState = uiState.value
             val isLiveCamera = _debugFrame.value == null
+            val epoch = ++holdSessionEpoch
+            holdResampleSeq++
+            heldSession = null
+            holdInitInFlight = r != null
+            holdNeedsResampleAfterInit = false
+            _savedToast.value = null
             _isPaused.value = true
             r?.setPaused(true)
             if (r != null) {
@@ -188,8 +270,22 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
                             cameraController.sleep()
                         }
                         _liveSample.value = captureData.correctedSample
-                        val savedId = persistCapturedSwatch(curState, captureData)
-                        _savedToastId.value = savedId
+                        val savedEntity = persistCapturedSwatch(curState, captureData)
+                        if (_isPaused.value && epoch == holdSessionEpoch) {
+                            heldSession = HeldSwatchSession(
+                                swatchId = savedEntity.id,
+                                entity = savedEntity,
+                                cleanBitmap = captureData.cleanBitmap
+                            )
+                            holdInitInFlight = false
+                            _savedToast.value = savedEntity.id to "Saved to History • Drag reticle to adjust"
+                            if (holdNeedsResampleAfterInit) {
+                                holdNeedsResampleAfterInit = false
+                                refreshHeldSwatchSample()
+                            }
+                        } else {
+                            holdInitInFlight = false
+                        }
                     }
                 }
             } else if (curState.settings.turnOffCameraOnPause && isLiveCamera) {
@@ -197,8 +293,8 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
                 cameraController.sleep()
             }
         } else {
+            lockHeldSwatch()
             _isPaused.value = false
-            _savedToastId.value = null
             renderer?.setPaused(false)
             if (_debugFrame.value == null && _hasCameraPermission.value) {
                 bindCameraIfReady()
@@ -206,23 +302,115 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun lockHeldSwatch() {
+        heldSession = null
+        holdInitInFlight = false
+        holdNeedsResampleAfterInit = false
+        holdSessionEpoch++
+        _savedToast.value = null
+    }
+
+    private fun refreshHeldSwatchSample(overrideReticleMode: ReticleMode? = null) {
+        if (!_isPaused.value) return
+        if (holdInitInFlight) {
+            holdNeedsResampleAfterInit = true
+            return
+        }
+        val session = heldSession ?: return
+        val epoch = holdSessionEpoch
+        val seq = ++holdResampleSeq
+        val reticleMode = overrideReticleMode ?: uiState.value.settings.reticleMode
+        val curState = uiState.value
+        renderer?.capturePausedResample { resample: PausedResampleData ->
+            viewModelScope.launch(Dispatchers.Main) {
+                if (seq != holdResampleSeq) return@launch
+                _liveSample.value = resample.correctedSample
+                val jpegBytes = withContext(Dispatchers.IO) {
+                    SampleImageOverlay.encodeWithOverlayJpeg(
+                        cleanBitmap = session.cleanBitmap,
+                        reticleMode = reticleMode,
+                        sampleImageRect = resample.sampleImageRect
+                    )
+                }
+                if (seq != holdResampleSeq) return@launch
+                val latest = heldSession?.takeIf { it.swatchId == session.swatchId }?.entity ?: session.entity
+                val candidate = buildSwatchEntity(
+                    id = latest.id,
+                    timestampMs = latest.timestampMs,
+                    label = latest.label,
+                    note = latest.note,
+                    state = curState,
+                    reticleMode = reticleMode,
+                    correctedSample = resample.correctedSample,
+                    rawSample = resample.rawSample,
+                    thumbnailPath = latest.thumbnailPath
+                )
+                val updated = swatchRepo.updateSwatchSample(
+                    entity = candidate,
+                    oldThumbnailPath = latest.thumbnailPath,
+                    newThumbnailJpeg = jpegBytes
+                )
+                if (epoch == holdSessionEpoch && heldSession?.swatchId == updated.id) {
+                    heldSession = session.copy(entity = updated)
+                    _savedToast.value = updated.id to "Sample updated in History"
+                }
+            }
+        }
+    }
+
     private suspend fun persistCapturedSwatch(
         state: ViewfinderUiState,
         capture: PauseCaptureData
-    ): Long {
+    ): SwatchEntity {
+        val reticleMode = state.settings.reticleMode
+        val jpegBytes = withContext(Dispatchers.IO) {
+            SampleImageOverlay.encodeWithOverlayJpeg(
+                cleanBitmap = capture.cleanBitmap,
+                reticleMode = reticleMode,
+                sampleImageRect = capture.sampleImageRect
+            )
+        }
+        val entity = buildSwatchEntity(
+            id = 0L,
+            timestampMs = System.currentTimeMillis(),
+            label = "",
+            note = "",
+            state = state,
+            reticleMode = reticleMode,
+            correctedSample = capture.correctedSample,
+            rawSample = capture.rawSample,
+            thumbnailPath = ""
+        )
+        return swatchRepo.saveSwatchEntity(entity, jpegBytes)
+    }
+
+    private fun buildSwatchEntity(
+        id: Long,
+        timestampMs: Long,
+        label: String,
+        note: String,
+        state: ViewfinderUiState,
+        reticleMode: ReticleMode,
+        correctedSample: ReticleSample,
+        rawSample: ReticleSample,
+        thumbnailPath: String
+    ): SwatchEntity {
         val corr = ColorSpaceConverter.convertFromSrgb255(
-            capture.correctedSample.r,
-            capture.correctedSample.g,
-            capture.correctedSample.b
+            correctedSample.r,
+            correctedSample.g,
+            correctedSample.b
         )
         val raw = ColorSpaceConverter.convertFromSrgb255(
-            capture.rawSample.r,
-            capture.rawSample.g,
-            capture.rawSample.b
+            rawSample.r,
+            rawSample.g,
+            rawSample.b
         )
 
-        val entity = SwatchEntity(
-            timestampMs = System.currentTimeMillis(),
+        return SwatchEntity(
+            id = id,
+            timestampMs = timestampMs,
+            label = label,
+            note = note,
             r = corr.r,
             g = corr.g,
             b = corr.b,
@@ -250,20 +438,34 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
             rawG = raw.g,
             rawB = raw.b,
             rawHex = raw.hex,
-            reticleMode = if (state.settings.reticleMode == ReticleMode.PINPOINT) "PINPOINT" else "AREA",
-            sampleStdDev = capture.correctedSample.stdDev,
+            reticleMode = if (reticleMode == ReticleMode.PINPOINT) "PINPOINT" else "AREA",
+            sampleStdDev = correctedSample.stdDev,
             calibrationMode = state.calibration.mode.dbValue,
             cardLayout = state.calibration.detectedLayout.name,
             meanDeltaE = state.calibration.meanDeltaE,
             hardwareLocked = state.hardwareState.lockRequested,
-            thumbnailPath = ""
+            thumbnailPath = thumbnailPath
         )
-        return swatchRepo.saveSwatch(entity, capture.thumbnailJpeg)
     }
 
     // --- Mode & Calibration Controls ---
 
+    private fun resumeLiveViewIfPaused() {
+        if (_isPaused.value) {
+            lockHeldSwatch()
+            _isPaused.value = false
+            renderer?.setPaused(false)
+            if (_debugFrame.value == null && _hasCameraPermission.value) {
+                bindCameraIfReady()
+            }
+        }
+    }
+
     fun setCalibrationMode(mode: CalibrationMode) {
+        lockHeldSwatch()
+        if (mode == CalibrationMode.SAMPLE) {
+            resumeLiveViewIfPaused()
+        }
         coordinator.setMode(mode)
         if (mode == CalibrationMode.FIXTURE) {
             _debugFrame.value?.let { coordinator.analyzeDebugFrameInFixtureMode(it) }
@@ -280,19 +482,20 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onReSampleCardClicked() {
+        resumeLiveViewIfPaused()
         coordinator.reSampleCard()
     }
 
-    fun onOpenManualCorners() {
-        coordinator.openManualCornerAdjust(_debugFrame.value)
+    fun onPreviewSampleCorners(corners: FloatArray) {
+        coordinator.previewManualCorners(corners)
     }
 
-    fun onSubmitManualCorners(corners: FloatArray) {
-        coordinator.submitManualCorners(corners)
+    fun onAcceptSampleReview(corners: FloatArray) {
+        coordinator.acceptSampleReview(corners)
     }
 
-    fun onCancelManualCorners() {
-        coordinator.cancelManualCornerAdjust()
+    fun onRetakeSample() {
+        coordinator.retakeSample()
     }
 
     // --- Reticle & Settings ---
@@ -303,7 +506,15 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
         } else {
             ReticleMode.PINPOINT
         }
+        _reticlePosition.value = ReticlePosition.CENTER
+        renderer?.setReticleConfig(next, uiState.value.settings.pinpointSize)
+        renderer?.setReticlePosition(ReticlePosition.CENTER.x, ReticlePosition.CENTER.y)
         viewModelScope.launch { settingsStore.setReticleMode(next) }
+        if (_isPaused.value && (heldSession != null || holdInitInFlight)) {
+            refreshHeldSwatchSample(overrideReticleMode = next)
+        } else if (_isPaused.value) {
+            _savedToast.value = null
+        }
     }
 
     fun setActiveColorSpace(space: ColorSpaceType) {
@@ -353,12 +564,12 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun activateDebugFrame(frame: LoadedDebugFrame) {
+        lockHeldSwatch()
         val prev = _debugFrame.value
         _debugFrame.value = frame
         coordinator.invalidateLiveStream()
         cameraController.sleep()
         _isPaused.value = false
-        _savedToastId.value = null
         renderer?.setPaused(false)
         renderer?.setDebugBitmap(frame.bitmap)
         if (coordinator.state.value.mode == CalibrationMode.FIXTURE) {
@@ -370,6 +581,7 @@ class SwatchyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun returnToLiveCamera() {
+        lockHeldSwatch()
         val prev = _debugFrame.value
         _debugFrame.value = null
         coordinator.invalidateLiveStream()

@@ -44,6 +44,18 @@ data class ViewportTransform(
     }
 
     companion object {
+        /**
+         * Converts an FBO UV rect [u0, vBottom, u1, vTop] (bottom-left origin)
+         * into normalized upright image coordinates [nx0, ny0, nx1, ny1] (top-left origin).
+         */
+        fun fboUvRectToImageNormRect(uvRect: FloatArray): FloatArray {
+            val nx0 = uvRect[0].coerceIn(0f, 1f)
+            val nx1 = uvRect[2].coerceIn(0f, 1f)
+            val ny0 = (1f - uvRect[3]).coerceIn(0f, 1f)
+            val ny1 = (1f - uvRect[1]).coerceIn(0f, 1f)
+            return floatArrayOf(nx0, ny0, nx1, ny1)
+        }
+
         fun compute(
             viewWidth: Int,
             viewHeight: Int,

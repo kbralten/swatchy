@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ca.bralten.swatchy.data.PinpointSizeOption
 import ca.bralten.swatchy.data.ReticleMode
+import ca.bralten.swatchy.gl.ReticlePosition
 import ca.bralten.swatchy.gl.ViewportTransform
 import java.util.Locale
 import kotlin.math.max
@@ -36,8 +37,11 @@ fun ReticleAndQuadOverlay(
     detectedCorners: FloatArray?,
     cardLost: Boolean,
     showQuad: Boolean,
+    showReticle: Boolean = true,
     reticleMode: ReticleMode,
     pinpointSize: PinpointSizeOption,
+    reticlePosition: ReticlePosition = ReticlePosition.CENTER,
+    isDraggingReticle: Boolean = false,
     sampleStdDev: Float,
     modifier: Modifier = Modifier
 ) {
@@ -89,91 +93,123 @@ fun ReticleAndQuadOverlay(
                 }
             }
 
-            // Center sampling reticle
-            val cx = w * 0.5f
-            val cy = h * 0.5f
+            // Sampling reticle
+            if (showReticle) {
+                val cx = w * reticlePosition.x
+                val cy = h * reticlePosition.y
 
-            when (reticleMode) {
-                ReticleMode.PINPOINT -> {
-                    val sampleBoxPx = when (pinpointSize) {
-                        PinpointSizeOption.PX_7 -> 7f
-                        PinpointSizeOption.PCT_05 -> max(5f, 0.005f * min(w, h))
+                when (reticleMode) {
+                    ReticleMode.PINPOINT -> {
+                        val sampleBoxPx = when (pinpointSize) {
+                            PinpointSizeOption.PX_7 -> 7f
+                            PinpointSizeOption.PCT_05 -> max(5f, 0.005f * min(w, h))
+                        }
+                        val ringRadius = max(14.dp.toPx(), sampleBoxPx * 1.8f)
+                        val haloWidth = if (isDraggingReticle) 4.25.dp.toPx() else 3.5.dp.toPx()
+                        val ringWidth = if (isDraggingReticle) 2.5.dp.toPx() else 1.75.dp.toPx()
+
+                        // Subtle dark halo for contrast on bright surfaces
+                        drawCircle(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            radius = ringRadius,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = haloWidth)
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = ringRadius,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = ringWidth)
+                        )
+
+                        val gap = 6.dp.toPx()
+                        val arm = ringRadius + 8.dp.toPx()
+                        val lines = listOf(
+                            Offset(cx - arm, cy) to Offset(cx - gap, cy),
+                            Offset(cx + gap, cy) to Offset(cx + arm, cy),
+                            Offset(cx, cy - arm) to Offset(cx, cy - gap),
+                            Offset(cx, cy + gap) to Offset(cx, cy + arm)
+                        )
+                        for ((a, b) in lines) {
+                            drawLine(Color.Black.copy(alpha = 0.55f), a, b, strokeWidth = 3.dp.toPx())
+                            drawLine(Color.White, a, b, strokeWidth = 1.5.dp.toPx())
+                        }
                     }
-                    val ringRadius = max(14.dp.toPx(), sampleBoxPx * 1.8f)
 
-                    // Subtle dark halo for contrast on bright surfaces
-                    drawCircle(
-                        color = Color.Black.copy(alpha = 0.55f),
-                        radius = ringRadius,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 3.5.dp.toPx())
-                    )
-                    drawCircle(
-                        color = Color.White,
-                        radius = ringRadius,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 1.75.dp.toPx())
-                    )
+                    ReticleMode.AREA -> {
+                        val side = min(w, h) / 3f
+                        val x0 = cx - side * 0.5f
+                        val y0 = cy - side * 0.5f
+                        val x1 = cx + side * 0.5f
+                        val y1 = cy + side * 0.5f
 
-                    val gap = 6.dp.toPx()
-                    val arm = ringRadius + 8.dp.toPx()
-                    val lines = listOf(
-                        Offset(cx - arm, cy) to Offset(cx - gap, cy),
-                        Offset(cx + gap, cy) to Offset(cx + arm, cy),
-                        Offset(cx, cy - arm) to Offset(cx, cy - gap),
-                        Offset(cx, cy + gap) to Offset(cx, cy + arm)
-                    )
-                    for ((a, b) in lines) {
-                        drawLine(Color.Black.copy(alpha = 0.55f), a, b, strokeWidth = 3.dp.toPx())
-                        drawLine(Color.White, a, b, strokeWidth = 1.5.dp.toPx())
+                        // Subtle alignment guides matching square edges
+                        val guideColor = Color.White.copy(alpha = 0.20f)
+                        drawLine(guideColor, Offset(x0, 0f), Offset(x0, h), strokeWidth = 1.dp.toPx())
+                        drawLine(guideColor, Offset(x1, 0f), Offset(x1, h), strokeWidth = 1.dp.toPx())
+                        drawLine(guideColor, Offset(0f, y0), Offset(w, y0), strokeWidth = 1.dp.toPx())
+                        drawLine(guideColor, Offset(0f, y1), Offset(w, y1), strokeWidth = 1.dp.toPx())
+
+                        val haloWidth = if (isDraggingReticle) 4.75.dp.toPx() else 4.dp.toPx()
+                        val boxWidth = if (isDraggingReticle) 2.75.dp.toPx() else 2.dp.toPx()
+
+                        drawRect(
+                            color = Color.Black.copy(alpha = 0.5f),
+                            topLeft = Offset(x0, y0),
+                            size = Size(side, side),
+                            style = Stroke(width = haloWidth)
+                        )
+                        drawRect(
+                            color = Color.White,
+                            topLeft = Offset(x0, y0),
+                            size = Size(side, side),
+                            style = Stroke(width = boxWidth)
+                        )
+                        if (isDraggingReticle) {
+                            val dotRadius = 3.5.dp.toPx()
+                            for (pt in listOf(
+                                Offset(x0, y0),
+                                Offset(x1, y0),
+                                Offset(x1, y1),
+                                Offset(x0, y1)
+                            )) {
+                                drawCircle(color = Color.White, radius = dotRadius, center = pt)
+                            }
+                        }
                     }
-                }
-
-                ReticleMode.AREA -> {
-                    val side = min(w, h) / 3f
-                    val x0 = cx - side * 0.5f
-                    val y0 = cy - side * 0.5f
-                    val x1 = cx + side * 0.5f
-                    val y1 = cy + side * 0.5f
-
-                    // Subtle alignment guides matching square edges
-                    val guideColor = Color.White.copy(alpha = 0.20f)
-                    drawLine(guideColor, Offset(x0, 0f), Offset(x0, h), strokeWidth = 1.dp.toPx())
-                    drawLine(guideColor, Offset(x1, 0f), Offset(x1, h), strokeWidth = 1.dp.toPx())
-                    drawLine(guideColor, Offset(0f, y0), Offset(w, y0), strokeWidth = 1.dp.toPx())
-                    drawLine(guideColor, Offset(0f, y1), Offset(w, y1), strokeWidth = 1.dp.toPx())
-
-                    drawRect(
-                        color = Color.Black.copy(alpha = 0.5f),
-                        topLeft = Offset(x0, y0),
-                        size = Size(side, side),
-                        style = Stroke(width = 4.dp.toPx())
-                    )
-                    drawRect(
-                        color = Color.White,
-                        topLeft = Offset(x0, y0),
-                        size = Size(side, side),
-                        style = Stroke(width = 2.dp.toPx())
-                    )
                 }
             }
         }
 
-        // Surface non-uniformity indicator (FR-1.4), positioned cleanly below the reticle
-        if (sampleStdDev > 18f) {
-            val offsetYPx = with(density) {
+        // Surface non-uniformity indicator (FR-1.4), positioned cleanly near the reticle
+        if (showReticle && sampleStdDev > 18f) {
+            val (offsetXPx, offsetYPx) = with(density) {
+                val viewW = constraints.maxWidth.toFloat()
+                val viewH = constraints.maxHeight.toFloat()
+                val cx = viewW * reticlePosition.x
+                val cy = viewH * reticlePosition.y
                 val baseHalf = when (reticleMode) {
                     ReticleMode.PINPOINT -> 26.dp.toPx()
-                    ReticleMode.AREA -> min(constraints.maxWidth, constraints.maxHeight) / 6f
+                    ReticleMode.AREA -> min(viewW, viewH) / 6f
                 }
-                (baseHalf + 20.dp.toPx()).roundToInt()
+                val halfW = viewW * 0.5f
+                val marginPx = 96.dp.toPx()
+                val ox = if (halfW > marginPx) {
+                    (cx - halfW).coerceIn(-(halfW - marginPx), (halfW - marginPx))
+                } else {
+                    0f
+                }
+                val belowY = cy + baseHalf + 16.dp.toPx()
+                val aboveY = cy - baseHalf - 40.dp.toPx()
+                val oy = if (belowY > viewH * 0.70f && aboveY > 64.dp.toPx()) aboveY else belowY
+                ox.roundToInt() to oy.roundToInt()
             }
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = Color(0xCC2B2212),
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset { IntOffset(0, offsetYPx) }
+                    .align(Alignment.TopCenter)
+                    .offset { IntOffset(offsetXPx, offsetYPx) }
             ) {
                 Text(
                     text = String.format(Locale.US, "Textured surface (σ %.1f)", sampleStdDev),

@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -73,6 +74,7 @@ fun HistorySheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isGridView by remember { mutableStateOf(false) }
+    var fullScreenSwatch by remember { mutableStateOf<Pair<SwatchEntity, ImageBitmap>?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -189,12 +191,21 @@ fun HistorySheet(
                             swatch = item,
                             activeColorSpace = activeColorSpace,
                             onClick = { onSelectSwatch(item) },
+                            onImageClick = { bmp -> fullScreenSwatch = item to bmp },
                             onDelete = { onDeleteSwatch(item) }
                         )
                     }
                 }
             }
         }
+    }
+
+    fullScreenSwatch?.let { (swatch, bmp) ->
+        FullScreenSwatchImageDialog(
+            swatch = swatch,
+            imageBitmap = bmp,
+            onDismiss = { fullScreenSwatch = null }
+        )
     }
 }
 
@@ -203,6 +214,7 @@ private fun SwatchHistoryRow(
     swatch: SwatchEntity,
     activeColorSpace: ColorSpaceType,
     onClick: () -> Unit,
+    onImageClick: (ImageBitmap) -> Unit,
     onDelete: () -> Unit
 ) {
     val values = remember(swatch) {
@@ -243,11 +255,14 @@ private fun SwatchHistoryRow(
             if (thumb != null) {
                 Image(
                     bitmap = thumb,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                    contentDescription = "View saved sample image",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .size(46.dp)
                         .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF101014))
+                        .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(8.dp))
+                        .clickable { onImageClick(thumb) }
                 )
                 Spacer(Modifier.width(10.dp))
             }

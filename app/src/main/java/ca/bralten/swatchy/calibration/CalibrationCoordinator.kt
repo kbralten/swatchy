@@ -70,11 +70,15 @@ class CalibrationCoordinator(
 
     private val smoother = ProfileSmoother(alpha = 0.25f)
     private val sampleMachine = SampleModeStateMachine<Bitmap>(lockTimeoutMs = 1500L)
-    private var previousCalibratedBeforeManual: SampleModeState.CalibratedActive<Bitmap>? = null
+    private val sampleLock = Any()
 
     private val isProcessing = AtomicBoolean(false)
     @Volatile
     private var sourceEpoch = 0
+    @Volatile
+    private var sampleEpoch = 0
+    @Volatile
+    private var reviewSolveEpoch = 0
     private var lastFixtureRunMs = 0L
     private var lastDetectedMs = 0L
     private var consecutiveMisses = 0
@@ -91,19 +95,25 @@ class CalibrationCoordinator(
         smoother.reset()
         consecutiveMisses = 0
         lastDetectedMs = 0L
+        sampleEpoch++
+        reviewSolveEpoch++
 
-        if (newMode != CalibrationMode.SAMPLE) {
-            val action = sampleMachine.reset()
-            if (action == SampleModeAction.UnlockHardware && _state.value.mode == CalibrationMode.SAMPLE) {
-                cameraController.setHardwareLock(false)
+        val wasSample = _state.value.mode == CalibrationMode.SAMPLE
+        val nextSampleState = synchronized(sampleLock) {
+            if (newMode != CalibrationMode.SAMPLE) {
+                val action = sampleMachine.reset()
+                if (action == SampleModeAction.UnlockHardware && wasSample) {
+                    cameraController.setHardwareLock(false)
+                }
             }
+            sampleMachine.state
         }
 
         _state.value = CalibrationUiState(
             mode = newMode,
             activeProfile = CalibrationProfile.IDENTITY,
             hasValidCalibration = false,
-            sampleState = sampleMachine.state
+            sampleState = nextSampleState
         )
     }
 
@@ -116,7 +126,7 @@ class CalibrationCoordinator(
         if (_state.value.mode != CalibrationMode.FIXTURE) return
 
         val now = SystemClock.elapsedRealtime()
-        if (now - lastFixtureRunMs < 150L) return
+        if (now - lastFixtureRunMs < 66L) return
         if (!isProcessing.compareAndSet(false, true)) return
         lastFixtureRunMs = now
 
@@ -166,12 +176,12 @@ class CalibrationCoordinator(
         if (res.detected && profile != null) {
             lastDetectedMs = now
             consecutiveMisses = 0
-            val smoothed = smoother.update(profile, res.corners, res.sampledSrgb)
+            val smoothed = smoother.update(profile, res.sampledSrgb)
             _state.update {
                 it.copy(
                     activeProfile = smoothed.profile,
                     hasValidCalibration = true,
-                    detectedCorners = smoothed.corners,
+                    detectedCorners = res.corners.copyOf(),
                     detectedLayout = res.layout,
                     confidence = res.confidence,
                     meanDeltaE = smoothed.profile.meanDeltaEAfter,
@@ -196,7 +206,12 @@ class CalibrationCoordinator(
 
         val now = SystemClock.elapsedRealtime()
         val isDebug = debugFrame != null
-        val action = sampleMachine.onStartSampleCard(now, isDebug)
+        val epoch = ++sampleEpoch
+        reviewSolveEpoch++
+
+        val action = synchronized(sampleLock) {
+            sampleMachine.onStartSampleCard(now, isDebug)
+        }
         syncSampleState()
 
         when (action) {
@@ -205,16 +220,19 @@ class CalibrationCoordinator(
                 sampleLockMonitorJob = scope.launch {
                     while (isActive) {
                         delay(50L)
+                        if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) break
                         val hw = cameraController.hardwareLockController.state.value
-                        val tickAction = sampleMachine.onHardwareStatusTick(
-                            aeLocked = hw.aeSettledLocked,
-                            awbLocked = hw.awbSettledLocked,
-                            nowMs = SystemClock.elapsedRealtime()
-                        )
+                        val tickAction = synchronized(sampleLock) {
+                            sampleMachine.onHardwareStatusTick(
+                                aeLocked = hw.aeSettledLocked,
+                                awbLocked = hw.awbSettledLocked,
+                                nowMs = SystemClock.elapsedRealtime()
+                            )
+                        }
                         if (tickAction == SampleModeAction.GrabSettledFrame) {
                             syncSampleState()
                             cameraController.snapshotLockedSensorState()
-                            requestLiveSettledFrame()
+                            requestLiveSettledFrame(epoch)
                             break
                         }
                     }
@@ -222,28 +240,46 @@ class CalibrationCoordinator(
             }
             SampleModeAction.GrabSettledFrame -> {
                 if (debugFrame != null) {
-                    runSampleDetectionOnDebugFrame(debugFrame)
+                    runSampleDetectionOnDebugFrame(debugFrame, epoch)
                 }
             }
             else -> Unit
         }
     }
 
-    private fun requestLiveSettledFrame() {
+    private fun requestLiveSettledFrame(epoch: Int) {
         cameraController.requestOneShotSettledFrame { uprightBmp, rawBuf, w, h, rot ->
-            sampleMachine.onSettledFrameCaptured()
+            if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) {
+                uprightBmp.recycle()
+                return@requestOneShotSettledFrame
+            }
+            synchronized(sampleLock) {
+                sampleMachine.onSettledFrameCaptured()
+            }
             syncSampleState()
 
             scope.launch(dispatcher) {
+                if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) {
+                    uprightBmp.recycle()
+                    return@launch
+                }
                 val res = PatchyNative.detectAndSolve(rawBuf, w, h, rot, preferredLayout)
-                sampleMachine.onDetectionComplete(res, uprightBmp)
+                synchronized(sampleLock) {
+                    if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) {
+                        uprightBmp.recycle()
+                        return@launch
+                    }
+                    sampleMachine.onDetectionComplete(res, uprightBmp)
+                }
                 applySampleMachineResult()
             }
         }
     }
 
-    private fun runSampleDetectionOnDebugFrame(debugFrame: LoadedDebugFrame) {
-        sampleMachine.onSettledFrameCaptured()
+    private fun runSampleDetectionOnDebugFrame(debugFrame: LoadedDebugFrame, epoch: Int) {
+        synchronized(sampleLock) {
+            sampleMachine.onSettledFrameCaptured()
+        }
         syncSampleState()
 
         val buf = ByteBuffer.allocateDirect(debugFrame.rgbaBuffer.capacity())
@@ -254,43 +290,38 @@ class CalibrationCoordinator(
 
         val bmpCopy = debugFrame.bitmap.copy(Bitmap.Config.ARGB_8888, false)
         scope.launch(dispatcher) {
+            if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) {
+                bmpCopy.recycle()
+                return@launch
+            }
             val res = PatchyNative.detectAndSolve(buf, debugFrame.width, debugFrame.height, 0, preferredLayout)
-            sampleMachine.onDetectionComplete(res, bmpCopy)
+            synchronized(sampleLock) {
+                if (epoch != sampleEpoch || _state.value.mode != CalibrationMode.SAMPLE) {
+                    bmpCopy.recycle()
+                    return@launch
+                }
+                sampleMachine.onDetectionComplete(res, bmpCopy)
+            }
             applySampleMachineResult()
         }
     }
 
-    fun openManualCornerAdjust(debugFrame: LoadedDebugFrame? = null) {
-        val cur = sampleMachine.state
-        previousCalibratedBeforeManual = cur as? SampleModeState.CalibratedActive<Bitmap>
-        if (sampleMachine.onOpenManualCornerAdjust(null)) {
-            syncSampleState()
-            return
+    fun previewManualCorners(corners: FloatArray) {
+        val epoch = sampleEpoch
+        val solveEpoch = ++reviewSolveEpoch
+        val bmp = synchronized(sampleLock) {
+            val review = sampleMachine.state as? SampleModeState.SampleReview<Bitmap> ?: return
+            sampleMachine.onReviewSolvingStarted(corners)
+            review.settledFrame
         }
-        // If IdleUncalibrated, grab a frame first
-        if (debugFrame != null) {
-            val bmpCopy = debugFrame.bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            if (sampleMachine.onOpenManualCornerAdjust(bmpCopy)) {
-                syncSampleState()
-            }
-        } else {
-            cameraController.setHardwareLock(true)
-            cameraController.requestOneShotSettledFrame { uprightBmp, _, _, _, _ ->
-                cameraController.snapshotLockedSensorState()
-                sampleMachine.onOpenManualCornerAdjust(uprightBmp)
-                syncSampleState()
-            }
-        }
-    }
+        syncSampleState()
 
-    fun submitManualCorners(corners: FloatArray) {
-        val manualState = sampleMachine.state as? SampleModeState.ManualCornerAdjust<Bitmap> ?: return
-        val bmp = manualState.settledFrame
         val buf = ByteBuffer.allocateDirect(bmp.byteCount)
         bmp.copyPixelsToBuffer(buf)
         buf.rewind()
 
         scope.launch(dispatcher) {
+            if (epoch != sampleEpoch || solveEpoch != reviewSolveEpoch) return@launch
             val res = PatchyNative.solveWithManualCorners(
                 rgbaBuffer = buf,
                 width = bmp.width,
@@ -299,25 +330,63 @@ class CalibrationCoordinator(
                 corners = corners,
                 preferredLayout = preferredLayout
             )
-            sampleMachine.onManualSolveComplete(res, bmp)
-            previousCalibratedBeforeManual = null
+            synchronized(sampleLock) {
+                if (epoch != sampleEpoch || solveEpoch != reviewSolveEpoch) return@launch
+                sampleMachine.onReviewSolveComplete(res, corners)
+            }
+            syncSampleState()
+        }
+    }
+
+    fun acceptSampleReview(corners: FloatArray) {
+        val epoch = sampleEpoch
+        val reviewInfo = synchronized(sampleLock) {
+            val cur = sampleMachine.state as? SampleModeState.SampleReview<Bitmap> ?: return
+            if (cur.solvedProfile != null && !cur.isSolving && cur.corners.contentEquals(corners)) {
+                sampleMachine.onAcceptSample()
+                null
+            } else {
+                val solveEpoch = ++reviewSolveEpoch
+                sampleMachine.onReviewSolvingStarted(corners)
+                Pair(cur.settledFrame, solveEpoch)
+            }
+        }
+        if (reviewInfo == null) {
+            applySampleMachineResult()
+            return
+        }
+        syncSampleState()
+
+        val (bmp, solveEpoch) = reviewInfo
+        val buf = ByteBuffer.allocateDirect(bmp.byteCount)
+        bmp.copyPixelsToBuffer(buf)
+        buf.rewind()
+
+        scope.launch(dispatcher) {
+            if (epoch != sampleEpoch || solveEpoch != reviewSolveEpoch) return@launch
+            val res = PatchyNative.solveWithManualCorners(
+                rgbaBuffer = buf,
+                width = bmp.width,
+                height = bmp.height,
+                rotationDegrees = 0,
+                corners = corners,
+                preferredLayout = preferredLayout
+            )
+            synchronized(sampleLock) {
+                if (epoch != sampleEpoch || solveEpoch != reviewSolveEpoch) return@launch
+                sampleMachine.onAcceptSolvedManual(res)
+            }
             applySampleMachineResult()
         }
     }
 
-    fun cancelManualCornerAdjust() {
-        val action = sampleMachine.onCancelManualAdjust(previousCalibratedBeforeManual)
-        previousCalibratedBeforeManual = null
-        if (action == SampleModeAction.UnlockHardware) {
-            cameraController.setHardwareLock(false)
-        }
-        applySampleMachineResult()
-    }
-
-    fun reSampleCard() {
+    fun retakeSample() {
         sampleLockMonitorJob?.cancel()
-        previousCalibratedBeforeManual = null
-        val action = sampleMachine.onReSampleCard()
+        sampleEpoch++
+        reviewSolveEpoch++
+        val (action, nextState) = synchronized(sampleLock) {
+            sampleMachine.onRetakeSample() to sampleMachine.state
+        }
         if (action == SampleModeAction.UnlockHardware) {
             cameraController.setHardwareLock(false)
         }
@@ -330,19 +399,43 @@ class CalibrationCoordinator(
                 confidence = 0f,
                 meanDeltaE = 0f,
                 cardLost = false,
-                sampleState = sampleMachine.state
+                sampleState = nextState
+            )
+        }
+    }
+
+    fun reSampleCard() {
+        sampleLockMonitorJob?.cancel()
+        sampleEpoch++
+        reviewSolveEpoch++
+        val (action, nextState) = synchronized(sampleLock) {
+            sampleMachine.onReSampleCard() to sampleMachine.state
+        }
+        if (action == SampleModeAction.UnlockHardware) {
+            cameraController.setHardwareLock(false)
+        }
+        _state.update {
+            it.copy(
+                activeProfile = CalibrationProfile.IDENTITY,
+                hasValidCalibration = false,
+                detectedCorners = null,
+                detectedLayout = CardLayout.AUTO,
+                confidence = 0f,
+                meanDeltaE = 0f,
+                cardLost = false,
+                sampleState = nextState
             )
         }
     }
 
     private fun applySampleMachineResult() {
-        val st = sampleMachine.state
-        if (st is SampleModeState.CalibratedActive<Bitmap>) {
+        val st = synchronized(sampleLock) { sampleMachine.state }
+        if (st is SampleModeState.CalibratedActive) {
             _state.update {
                 it.copy(
                     activeProfile = st.profile,
                     hasValidCalibration = true,
-                    detectedCorners = st.corners,
+                    detectedCorners = null,
                     detectedLayout = st.layout,
                     confidence = 1f,
                     meanDeltaE = st.profile.meanDeltaEAfter,
@@ -356,7 +449,8 @@ class CalibrationCoordinator(
     }
 
     private fun syncSampleState() {
-        _state.update { it.copy(sampleState = sampleMachine.state) }
+        val st = synchronized(sampleLock) { sampleMachine.state }
+        _state.update { it.copy(sampleState = st) }
     }
 
     fun release() {

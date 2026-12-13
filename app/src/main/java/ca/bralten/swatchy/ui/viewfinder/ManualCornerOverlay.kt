@@ -1,6 +1,7 @@
 package ca.bralten.swatchy.ui.viewfinder
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -8,14 +9,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -39,21 +44,32 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ca.bralten.swatchy.calibration.CalibrationProfile
+import ca.bralten.swatchy.calibration.CardLayout
 import ca.bralten.swatchy.gl.ViewportTransform
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 @Composable
-fun ManualCornerOverlay(
+fun SampleReviewOverlay(
     settledBitmap: Bitmap,
     initialCorners: FloatArray,
-    onConfirm: (FloatArray) -> Unit,
-    onCancel: () -> Unit,
+    resetCorners: FloatArray,
+    autoDetected: Boolean,
+    solvedProfile: CalibrationProfile?,
+    solvedLayout: CardLayout,
+    isSolving: Boolean,
+    onCornersDragEnd: (FloatArray) -> Unit,
+    onApply: (FloatArray) -> Unit,
+    onRetake: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler { onRetake() }
+
     val imageBitmap = remember(settledBitmap) { settledBitmap.asImageBitmap() }
-    var corners by remember(initialCorners) { mutableStateOf(initialCorners.copyOf()) }
+    var corners by remember(settledBitmap) { mutableStateOf(initialCorners.copyOf()) }
     var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
     var activeHandleIdx by remember { mutableIntStateOf(-1) }
     var dragViewPos by remember { mutableStateOf<Offset?>(null) }
@@ -68,8 +84,6 @@ fun ManualCornerOverlay(
         )
     }
 
-    val handleLabels = remember { listOf("TL", "TR", "BR", "BL") }
-
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -80,16 +94,57 @@ fun ManualCornerOverlay(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (autoDetected) "Sample Captured" else "Card Not Auto-Detected",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp
+                )
+                Spacer(Modifier.width(8.dp))
+                val (badgeBg, badgeFg, badgeText) = when {
+                    isSolving -> Triple(
+                        Color(0xFF282830),
+                        Color(0xFFD0D0DA),
+                        "Solving…"
+                    )
+                    solvedProfile != null -> Triple(
+                        Color(0xFF1F3626),
+                        Color(0xFF86EFAC),
+                        String.format(Locale.US, "%s • ΔE %.1f", solvedLayout.shortLabel, solvedProfile.meanDeltaEAfter)
+                    )
+                    else -> Triple(
+                        Color(0xFF3F2B0D),
+                        Color(0xFFFCD34D),
+                        "Place corners on card"
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = badgeBg
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeFg,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
             Text(
-                text = "Align Corners to 6×4 Patch Perimeter",
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 15.sp
-            )
-            Text(
-                text = "Place handles on the outer corners of the colored patches (inside the dark bezel).",
+                text = if (autoDetected) {
+                    "Drag any corner handle to adjust, or apply calibration."
+                } else {
+                    "Drag the 4 handles to the outer corners of the 6×4 color patches."
+                },
                 color = Color(0xFFB4B4BE),
                 fontSize = 12.sp
             )
@@ -123,6 +178,9 @@ fun ManualCornerOverlay(
                             }
                         },
                         onDragEnd = {
+                            if (activeHandleIdx >= 0) {
+                                onCornersDragEnd(corners.copyOf())
+                            }
                             activeHandleIdx = -1
                             dragViewPos = null
                         },
@@ -280,25 +338,31 @@ fun ManualCornerOverlay(
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedButton(
-                onClick = onCancel,
+                onClick = onRetake,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Cancel")
+                Text("Retake")
             }
             OutlinedButton(
                 onClick = {
-                    corners = floatArrayOf(0.2f, 0.25f, 0.8f, 0.25f, 0.8f, 0.75f, 0.2f, 0.75f)
+                    val reset = resetCorners.copyOf()
+                    corners = reset
+                    onCornersDragEnd(reset.copyOf())
                 },
                 modifier = Modifier.weight(1f)
             ) {
                 Text("Reset")
             }
             Button(
-                onClick = { onConfirm(corners) },
+                onClick = { onApply(corners.copyOf()) },
+                enabled = !isSolving,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4ADE80), contentColor = Color.Black),
                 modifier = Modifier.weight(1.3f)
             ) {
-                Text("Solve (${handleLabels.size} pts)", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (isSolving) "Solving…" else "Apply",
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

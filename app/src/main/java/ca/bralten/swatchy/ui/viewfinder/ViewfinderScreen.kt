@@ -3,7 +3,10 @@ package ca.bralten.swatchy.ui.viewfinder
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,20 +22,28 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ca.bralten.swatchy.BuildConfig
@@ -58,8 +69,31 @@ fun ViewfinderScreen(
     var showSettings by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var selectedSwatch by remember { mutableStateOf<SwatchEntity?>(null) }
+    var glViewRef by remember { mutableStateOf<ColorCorrectedView?>(null) }
+    var isDraggingReticle by remember { mutableStateOf(false) }
 
-    val manualState = uiState.calibration.sampleState as? SampleModeState.ManualCornerAdjust<Bitmap>
+    val reviewState = uiState.calibration.sampleState as? SampleModeState.SampleReview<Bitmap>
+    val isSampleCaptureStage = uiState.calibration.mode == CalibrationMode.SAMPLE &&
+        uiState.calibration.sampleState !is SampleModeState.CalibratedActive
+    val latestIsSampleCaptureStage by rememberUpdatedState(isSampleCaptureStage)
+
+    DisposableEffect(lifecycleOwner, glViewRef) {
+        val view = glViewRef ?: return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    view.onResume()
+                    view.requestRender()
+                }
+                Lifecycle.Event.ON_PAUSE -> view.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -82,31 +116,64 @@ fun ViewfinderScreen(
                             viewModel.onReticleSampled(sample)
                         }
                     ).also { glView ->
+                        glViewRef = glView
                         viewModel.attachRenderer(glView.renderer)
                     }
                 },
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(Unit) {
-                        detectTapGestures(onTap = {
-                            viewModel.onTogglePauseAndSave()
-                        })
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (latestIsSampleCaptureStage) return@awaitEachGesture
+
+                            var overSlop = Offset.Zero
+                            val dragChange = awaitTouchSlopOrCancellation(down.id) { change, over ->
+                                overSlop = over
+                                change.consume()
+                            }
+
+                            if (dragChange == null) {
+                                if (currentEvent.type == PointerEventType.Release &&
+                                    currentEvent.changes.any { it.id == down.id && it.changedToUp() }
+                                ) {
+                                    viewModel.onTogglePauseAndSave()
+                                }
+                            } else {
+                                isDraggingReticle = true
+                                try {
+                                    if (overSlop != Offset.Zero) {
+                                        viewModel.onDragReticleBy(overSlop.x, overSlop.y)
+                                    }
+                                    drag(dragChange.id) { change ->
+                                        val delta = change.positionChange()
+                                        change.consume()
+                                        if (delta != Offset.Zero) {
+                                            viewModel.onDragReticleBy(delta.x, delta.y)
+                                        }
+                                    }
+                                } finally {
+                                    isDraggingReticle = false
+                                    viewModel.onReticleDragEnd()
+                                }
+                            }
+                        }
                     }
             )
 
-            // Quad wireframe & center reticle overlay
-            val showQuad = when (uiState.calibration.mode) {
-                CalibrationMode.FIXTURE -> uiState.calibration.hasValidCalibration
-                CalibrationMode.SAMPLE -> uiState.calibration.sampleState is SampleModeState.CalibratedActive<*>
-                CalibrationMode.NONE -> false
-            }
+            // Quad wireframe & sampling reticle overlay
+            val showQuad = uiState.calibration.mode == CalibrationMode.FIXTURE &&
+                uiState.calibration.hasValidCalibration
             ReticleAndQuadOverlay(
                 viewportTransform = uiState.viewportTransform,
                 detectedCorners = uiState.calibration.detectedCorners,
                 cardLost = uiState.calibration.cardLost,
                 showQuad = showQuad,
+                showReticle = !isSampleCaptureStage,
                 reticleMode = uiState.settings.reticleMode,
                 pinpointSize = uiState.settings.pinpointSize,
+                reticlePosition = uiState.reticlePosition,
+                isDraggingReticle = isDraggingReticle,
                 sampleStdDev = uiState.liveSample.stdDev,
                 modifier = Modifier.fillMaxSize()
             )
@@ -165,7 +232,10 @@ fun ViewfinderScreen(
                 debugFrameLabel = uiState.debugFrameLabel,
                 onSelectMode = { viewModel.setCalibrationMode(it) },
                 onToggleFixtureLock = { viewModel.toggleFixtureHardwareLock() },
-                onOpenSettings = { showSettings = true }
+                onOpenSettings = {
+                    viewModel.lockHeldSwatch()
+                    showSettings = true
+                }
             )
 
             BottomReadoutDock(
@@ -174,6 +244,7 @@ fun ViewfinderScreen(
                 reticleMode = uiState.settings.reticleMode,
                 isPaused = uiState.isPaused,
                 savedToastId = uiState.savedToastId,
+                savedToastText = uiState.savedToastText,
                 calibration = uiState.calibration,
                 latestSwatch = swatches.firstOrNull(),
                 onSelectColorSpace = { viewModel.setActiveColorSpace(it) },
@@ -181,18 +252,26 @@ fun ViewfinderScreen(
                 onTogglePause = { viewModel.onTogglePauseAndSave() },
                 onSampleCard = { viewModel.onSampleCardClicked() },
                 onReSampleCard = { viewModel.onReSampleCardClicked() },
-                onOpenManualCorners = { viewModel.onOpenManualCorners() },
-                onOpenHistory = { showHistory = true }
+                onOpenHistory = {
+                    viewModel.lockHeldSwatch()
+                    showHistory = true
+                }
             )
         }
 
-        // Sample Mode Manual Corner Adjustment Overlay
-        if (manualState != null) {
-            ManualCornerOverlay(
-                settledBitmap = manualState.settledFrame,
-                initialCorners = manualState.initialCorners,
-                onConfirm = { viewModel.onSubmitManualCorners(it) },
-                onCancel = { viewModel.onCancelManualCorners() }
+        // Sample Mode Captured / Corner Review Modal Overlay
+        if (reviewState != null) {
+            SampleReviewOverlay(
+                settledBitmap = reviewState.settledFrame,
+                initialCorners = reviewState.corners,
+                resetCorners = reviewState.resetCorners,
+                autoDetected = reviewState.autoDetected,
+                solvedProfile = reviewState.solvedProfile,
+                solvedLayout = reviewState.solvedLayout,
+                isSolving = reviewState.isSolving,
+                onCornersDragEnd = { viewModel.onPreviewSampleCorners(it) },
+                onApply = { viewModel.onAcceptSampleReview(it) },
+                onRetake = { viewModel.onRetakeSample() }
             )
         }
     }

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ca.bralten.swatchy.calibration.CalibrationMode
 import ca.bralten.swatchy.calibration.CalibrationUiState
+import ca.bralten.swatchy.calibration.SampleModeState
 import ca.bralten.swatchy.camera.HardwareCameraState
 import java.util.Locale
 
@@ -196,10 +197,15 @@ fun TopTelemetryBar(
                             color = Color(0xCC1C1C22)
                         ) {
                             Text(
-                                text = if (calibration.mode == CalibrationMode.FIXTURE) {
-                                    "Searching for 24-patch card…"
-                                } else {
-                                    "Aim at card & tap Sample"
+                                text = when (calibration.mode) {
+                                    CalibrationMode.FIXTURE -> "Searching for 24-patch card…"
+                                    CalibrationMode.SAMPLE -> when (calibration.sampleState) {
+                                        is SampleModeState.LockingHardware -> "Locking AE/AWB…"
+                                        is SampleModeState.CapturingSettledFrame -> "Capturing frame…"
+                                        is SampleModeState.DetectingAndSolving -> "Detecting card…"
+                                        else -> "Aim at card & tap Sample"
+                                    }
+                                    CalibrationMode.NONE -> ""
                                 },
                                 fontSize = 11.sp,
                                 color = Color(0xFFB4B4BE),

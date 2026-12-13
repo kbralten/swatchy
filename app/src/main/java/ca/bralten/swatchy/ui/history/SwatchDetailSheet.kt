@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,10 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,6 +70,7 @@ fun SwatchDetailSheet(
 
     var label by remember(swatch.id) { mutableStateOf(swatch.label) }
     var note by remember(swatch.id) { mutableStateOf(swatch.note) }
+    var showFullScreenImage by remember(swatch.id) { mutableStateOf(false) }
 
     val values = remember(swatch) {
         ColorSpaceConverter.convertFromSrgb255(swatch.rFloat, swatch.gFloat, swatch.bFloat)
@@ -149,14 +153,37 @@ fun SwatchDetailSheet(
                 }
 
                 if (thumb != null) {
-                    Image(
-                        bitmap = thumb,
-                        contentDescription = "Captured frame thumbnail",
-                        contentScale = ContentScale.Crop,
+                    Box(
                         modifier = Modifier
                             .size(72.dp)
                             .clip(RoundedCornerShape(12.dp))
-                    )
+                            .background(Color(0xFF101014))
+                            .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(12.dp))
+                            .clickable { showFullScreenImage = true }
+                    ) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = "Captured frame thumbnail",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.matchParentSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xAA121214)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.OpenInFull,
+                                contentDescription = "View full screen",
+                                tint = Color.White,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -251,6 +278,14 @@ fun SwatchDetailSheet(
                 }
             }
         }
+    }
+
+    if (showFullScreenImage && thumb != null) {
+        FullScreenSwatchImageDialog(
+            swatch = swatch,
+            imageBitmap = thumb,
+            onDismiss = { showFullScreenImage = false }
+        )
     }
 }
 
