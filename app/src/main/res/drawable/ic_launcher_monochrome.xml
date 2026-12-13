@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome 2x2 swatch tiles with center reticle cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37.5,34 L49,34 A3.5,3.5 0 0 1 52.5,37.5 L52.5,43.5 A10.5,10.5 0 0 0 43.5,52.5 L37.5,52.5 A3.5,3.5 0 0 1 34,49 L34,37.5 A3.5,3.5 0 0 1 37.5,34 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M59,34 L70.5,34 A3.5,3.5 0 0 1 74,37.5 L74,49 A3.5,3.5 0 0 1 70.5,52.5 L64.5,52.5 A10.5,10.5 0 0 0 55.5,43.5 L55.5,37.5 A3.5,3.5 0 0 1 59,34 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37.5,55.5 L43.5,55.5 A10.5,10.5 0 0 0 52.5,64.5 L52.5,70.5 A3.5,3.5 0 0 1 49,74 L37.5,74 A3.5,3.5 0 0 1 34,70.5 L34,59 A3.5,3.5 0 0 1 37.5,55.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64.5,55.5 L70.5,55.5 A3.5,3.5 0 0 1 74,59 L74,70.5 A3.5,3.5 0 0 1 70.5,74 L59,74 A3.5,3.5 0 0 1 55.5,70.5 L55.5,64.5 A10.5,10.5 0 0 0 64.5,55.5 Z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.4"
+        android:pathData="M54,47 A7,7 0 1,1 53.99,47 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,52 A2,2 0 1,1 53.99,52 Z" />
+</vector>

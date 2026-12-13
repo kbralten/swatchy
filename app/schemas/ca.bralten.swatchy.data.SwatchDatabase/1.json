@@ -1,0 +1,256 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "30d30e6eb0ca58b419fa0c1858529c2b",
+    "entities": [
+      {
+        "tableName": "swatches",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `timestampMs` INTEGER NOT NULL, `label` TEXT NOT NULL, `note` TEXT NOT NULL, `r` INTEGER NOT NULL, `g` INTEGER NOT NULL, `b` INTEGER NOT NULL, `rFloat` REAL NOT NULL, `gFloat` REAL NOT NULL, `bFloat` REAL NOT NULL, `hex` TEXT NOT NULL, `linearR` REAL NOT NULL, `linearG` REAL NOT NULL, `linearB` REAL NOT NULL, `labD65L` REAL NOT NULL, `labD65A` REAL NOT NULL, `labD65B` REAL NOT NULL, `labD50L` REAL NOT NULL, `labD50A` REAL NOT NULL, `labD50B` REAL NOT NULL, `hsvH` REAL NOT NULL, `hsvS` REAL NOT NULL, `hsvV` REAL NOT NULL, `cmykC` REAL NOT NULL, `cmykM` REAL NOT NULL, `cmykY` REAL NOT NULL, `cmykK` REAL NOT NULL, `rawR` INTEGER NOT NULL, `rawG` INTEGER NOT NULL, `rawB` INTEGER NOT NULL, `rawHex` TEXT NOT NULL, `reticleMode` TEXT NOT NULL, `sampleStdDev` REAL NOT NULL, `calibrationMode` TEXT NOT NULL, `cardLayout` TEXT NOT NULL, `meanDeltaE` REAL NOT NULL, `hardwareLocked` INTEGER NOT NULL, `thumbnailPath` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestampMs",
+            "columnName": "timestampMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "label",
+            "columnName": "label",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "note",
+            "columnName": "note",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "r",
+            "columnName": "r",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "g",
+            "columnName": "g",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "b",
+            "columnName": "b",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rFloat",
+            "columnName": "rFloat",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "gFloat",
+            "columnName": "gFloat",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "bFloat",
+            "columnName": "bFloat",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hex",
+            "columnName": "hex",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "linearR",
+            "columnName": "linearR",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "linearG",
+            "columnName": "linearG",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "linearB",
+            "columnName": "linearB",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD65L",
+            "columnName": "labD65L",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD65A",
+            "columnName": "labD65A",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD65B",
+            "columnName": "labD65B",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD50L",
+            "columnName": "labD50L",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD50A",
+            "columnName": "labD50A",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "labD50B",
+            "columnName": "labD50B",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hsvH",
+            "columnName": "hsvH",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hsvS",
+            "columnName": "hsvS",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hsvV",
+            "columnName": "hsvV",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cmykC",
+            "columnName": "cmykC",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cmykM",
+            "columnName": "cmykM",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cmykY",
+            "columnName": "cmykY",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cmykK",
+            "columnName": "cmykK",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawR",
+            "columnName": "rawR",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawG",
+            "columnName": "rawG",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawB",
+            "columnName": "rawB",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawHex",
+            "columnName": "rawHex",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "reticleMode",
+            "columnName": "reticleMode",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sampleStdDev",
+            "columnName": "sampleStdDev",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "calibrationMode",
+            "columnName": "calibrationMode",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cardLayout",
+            "columnName": "cardLayout",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "meanDeltaE",
+            "columnName": "meanDeltaE",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hardwareLocked",
+            "columnName": "hardwareLocked",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "thumbnailPath",
+            "columnName": "thumbnailPath",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [],
+        "foreignKeys": []
+      }
+    ],
+    "views": [],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '30d30e6eb0ca58b419fa0c1858529c2b')"
+    ]
+  }
+}
